@@ -64,7 +64,10 @@ class ApkImportRepository(
             } ?: throw IllegalArgumentException("File tidak bisa dibaca")
 
             try {
-                val isSplit = lower.endsWith(".apks") || lower.endsWith(".xapk") || isZip(copied)
+                // Split detection is by extension ONLY. A plain .apk must NOT be
+                // treated as split: every APK is itself a ZIP, so a magic-byte
+                // check would misclassify all of them (v0.3.0 bug).
+                val isSplit = lower.endsWith(".apks") || lower.endsWith(".xapk")
                 var baseFile: File? = null
                 try {
                     val (apkFile, splitCount) = if (isSplit) {
@@ -111,14 +114,6 @@ class ApkImportRepository(
                     } else null
                 }
         }.getOrNull() ?: uri.lastPathSegment
-    }
-
-    private fun isZip(file: File): Boolean {
-        if (file.length() < 4) return false
-        val magic = ByteArray(4)
-        file.inputStream().use { it.read(magic) }
-        return magic[0] == 0x50.toByte() && magic[1] == 0x4B.toByte() &&
-            magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
     }
 
     /**

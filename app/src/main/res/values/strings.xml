@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="device_admin_label">CloneX — Pengelola Profil Kerja</string>
+    <string name="device_admin_desc">CloneX mengelola profil kerja di perangkat ini: membuat profil, menginstal dan menyembunyikan aplikasi di dalam profil, dan meluncurkan aplikasi profil. CloneX tidak membaca data pribadi di luar profil kerja.</string>
+</resources>

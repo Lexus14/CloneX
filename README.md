@@ -1,4 +1,4 @@
-# CloneX — Hybrid Performance v0.3
+# CloneX — Hybrid Performance v0.3.1
 
 CloneX is an Android app-management prototype.
 
@@ -16,6 +16,9 @@ CloneX is an Android app-management prototype.
   without installing, running, or modifying the file. Split packages show
   their base APK plus how many APK entries they contain. Imported APKs can
   be turned into instance records from the Import tab.
+- Fixed in v0.3.1: plain .apk files were wrongly treated as split packages
+  (every APK is itself a ZIP), so import always failed with
+  "File ZIP tidak berisi APK". Split detection is now by file extension only.
 
 ## What it does NOT do yet
 - It does not execute cloned applications.

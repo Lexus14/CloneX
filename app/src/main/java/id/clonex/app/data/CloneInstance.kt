@@ -8,6 +8,10 @@ import androidx.room.PrimaryKey
  *
  * v0.2 scope: metadata only. No virtualization, no data isolation,
  * no APK modification. The engine still does not run clones.
+ *
+ * v0.4.0-poc.1 (Plan B): instances with engineId "workprofile" are real
+ * second copies of the app running inside an Android managed profile
+ * (work profile). profileUserId holds the numeric user id of that profile.
  */
 @Entity(tableName = "clone_instances")
 data class CloneInstance(
@@ -28,5 +32,8 @@ data class CloneInstance(
     /** Epoch millis when the instance was created. */
     val createdAt: Long,
     /** Epoch millis of the last metadata change (rename, icon, state). */
-    val updatedAt: Long
+    val updatedAt: Long,
+    /** Numeric user id of the managed profile (e.g. 10) when this instance
+     * lives in a work profile; null otherwise. */
+    val profileUserId: Int? = null
 )

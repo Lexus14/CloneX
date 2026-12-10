@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Minimal device-admin policy (Shelter pattern). Deliberately WITHOUT
+     <wipe-data /> in this PoC: profile removal is done by the user via
+     Settings -> Accounts. Adding wipe-data would also make the provisioning
+     warning scarier ("admin can erase data"). -->
+<device-admin xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-policies>
+    </uses-policies>
+</device-admin>

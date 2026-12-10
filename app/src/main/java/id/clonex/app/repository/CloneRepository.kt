@@ -13,7 +13,16 @@ class CloneRepository(private val dao: CloneDao) {
 
     val instances: Flow<List<CloneInstance>> = dao.getAll()
 
-    suspend fun create(sourcePackage: String, sourceVersion: String?, displayName: String): CloneInstance {
+    suspend fun create(sourcePackage: String, sourceVersion: String?, displayName: String): CloneInstance =
+        create(sourcePackage, sourceVersion, displayName, engineId = "none", profileUserId = null)
+
+    suspend fun create(
+        sourcePackage: String,
+        sourceVersion: String?,
+        displayName: String,
+        engineId: String,
+        profileUserId: Int?
+    ): CloneInstance {
         val now = System.currentTimeMillis()
         val instance = CloneInstance(
             id = UUID.randomUUID().toString(),
@@ -21,13 +30,21 @@ class CloneRepository(private val dao: CloneDao) {
             sourceVersion = sourceVersion,
             displayName = displayName,
             iconUri = null,
-            engineId = "none",
+            engineId = engineId,
             state = "CREATED",
             createdAt = now,
-            updatedAt = now
+            updatedAt = now,
+            profileUserId = profileUserId
         )
         dao.insert(instance)
         return instance
+    }
+
+    suspend fun getById(id: String): CloneInstance? = dao.getById(id)
+
+    suspend fun setState(id: String, state: String) {
+        val current = dao.getById(id) ?: return
+        dao.update(current.copy(state = state, updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun rename(id: String, newName: String) {

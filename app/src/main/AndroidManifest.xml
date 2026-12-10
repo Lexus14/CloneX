@@ -3,6 +3,14 @@
          Google Play restricts broad package visibility; review policy before publishing. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
 
+    <!-- v0.4.0-poc.1 (Plan B, work profile): installing/uninstalling copies
+         inside the managed profile. -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+
+    <uses-feature android:name="android.software.device_admin" android:required="true" />
+    <uses-feature android:name="android.software.managed_users" android:required="true" />
+
     <application
         android:allowBackup="false"
         android:label="CloneX"
@@ -14,6 +22,56 @@
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!-- Profile owner receiver for the work profile (Plan B). -->
+        <receiver
+            android:name=".receivers.CloneXDeviceAdminReceiver"
+            android:label="@string/device_admin_label"
+            android:description="@string/device_admin_desc"
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
+            <meta-data
+                android:name="android.app.device_admin"
+                android:resource="@xml/device_admin" />
+            <intent-filter>
+                <action android:name="android.app.action.DEVICE_ADMIN_ENABLED" />
+                <action android:name="android.app.action.DEVICE_ADMIN_DISABLED" />
+                <action android:name="android.app.action.PROVISION_MANAGED_PROFILE" />
+            </intent-filter>
+        </receiver>
+
+        <!-- Receives ACTION_PROVISIONING_SUCCESSFUL inside the managed profile
+             and finalizes it. Uses a framework translucent theme on purpose:
+             this project has no AppCompat dependency. -->
+        <activity
+            android:name=".ui.ProfileFinalizeActivity"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:permission="android.permission.BIND_DEVICE_ADMIN"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.app.action.PROVISIONING_SUCCESSFUL" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+        </activity>
+
+        <!-- Bridge activity that runs INSIDE the managed profile and performs
+             PackageInstaller install/uninstall there. Started cross-profile
+             from the parent via the custom actions below (resolved through
+             the cross-profile intent filter registered at finalization). -->
+        <activity
+            android:name=".profile.ProfileBridgeActivity"
+            android:excludeFromRecents="true"
+            android:launchMode="singleTask"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="id.clonex.app.action.INSTALL_IN_PROFILE" />
+                <action android:name="id.clonex.app.action.UNINSTALL_IN_PROFILE" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
     </application>

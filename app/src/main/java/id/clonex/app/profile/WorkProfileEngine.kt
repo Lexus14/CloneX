@@ -26,7 +26,7 @@ class WorkProfileEngine(
             ?: return@withContext EngineResult.Failed("Instance tidak ditemukan")
         val handle = WorkProfileManager.getProfileUserHandle(context)
             ?: return@withContext EngineResult.Failed("Profil kerja belum ada")
-        if (instance.profileUserId != null && instance.profileUserId != handle.identifier) {
+        if (instance.profileUserId != null && instance.profileUserId != WorkProfileManager.userIdOf(handle)) {
             return@withContext EngineResult.Failed("Instance ini milik profil kerja lain")
         }
         val component = WorkProfileManager.getLaunchComponent(

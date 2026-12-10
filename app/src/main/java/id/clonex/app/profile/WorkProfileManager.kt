@@ -22,6 +22,8 @@ import id.clonex.app.receivers.CloneXDeviceAdminReceiver
  * - No PackageManager.installExistingPackage (hidden API) — installs go
  *   through a PackageInstaller session created by ProfileBridgeActivity,
  *   an activity that runs INSIDE the managed profile.
+ * - No UserHandle.getIdentifier() / UserManager.getUserInfo() (hidden
+ *   APIs) — see userIdOf() and getProfileUserHandle().
  * - No reflection, no Binder proxying, no hooks, no root, no third-party
  *   virtualization engine.
  * - Installing a copy is NOT silent: the system shows a confirmation
@@ -72,27 +74,48 @@ object WorkProfileManager {
     fun isProfileOwner(context: Context): Boolean =
         runCatching { dpm(context).isProfileOwnerApp(context.packageName) }.getOrDefault(false)
 
-    /** True when the current context runs inside a managed profile. */
+    /**
+     * True when the current context runs inside a managed profile.
+     * The public form takes the admin component (API 24+); the no-arg
+     * form is not part of the public SDK.
+     */
     fun isManagedProfile(context: Context): Boolean =
-        runCatching { dpm(context).isManagedProfile() }.getOrDefault(false)
+        runCatching { dpm(context).isManagedProfile(adminComponent(context)) }.getOrDefault(false)
 
     // ------------------------------------------------------------ profile handle
 
     /**
      * The UserHandle of the CloneX managed profile, or null when there is none.
      * Never hardcodes a user id (usually 10, but not guaranteed).
+     *
+     * There is no public API to ask whether an arbitrary UserHandle is a
+     * managed profile: UserManager.getUserInfo() is hidden, and
+     * DevicePolicyManager.getProfileOwnerAsUser() is a @SystemApi. Only one
+     * managed profile can exist per device, so the first user that is not
+     * this app's own user is the work profile. Secondary (non-profile)
+     * users are out of scope for this PoC.
      */
     fun getProfileUserHandle(context: Context): UserHandle? {
         val um = userManager(context)
         val self = Process.myUserHandle()
-        return um.userProfiles.firstOrNull { handle ->
-            handle != self &&
-                um.getUserInfo(handle.identifier)?.isManagedProfile() == true
-        }
+        return um.userProfiles.firstOrNull { it != self }
     }
 
+    /**
+     * Numeric user id of a user handle.
+     *
+     * There is no public accessor for it: UserHandle.getIdentifier() is a
+     * hidden (@SystemApi) method, so it cannot be called from this app.
+     * UserHandle.hashCode() returns the user id in AOSP (equals/hashCode
+     * are defined over the numeric id), so it is stable across restarts,
+     * equal for equal handles, and different for different users. It is
+     * only used to match a stored instance to the current profile and
+     * for display — never as a hash.
+     */
+    fun userIdOf(handle: UserHandle): Int = handle.hashCode()
+
     /** Numeric user id of the managed profile, or null when there is none. */
-    fun getProfileUserId(context: Context): Int? = getProfileUserHandle(context)?.identifier
+    fun getProfileUserId(context: Context): Int? = getProfileUserHandle(context)?.let(::userIdOf)
 
     /** True when the managed profile is currently paused (quiet mode). */
     fun isQuietModeEnabled(context: Context, profileHandle: UserHandle): Boolean =

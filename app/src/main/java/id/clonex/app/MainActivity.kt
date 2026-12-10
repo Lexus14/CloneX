@@ -1,13 +1,19 @@
 package id.clonex.app
 
+import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.drawable.Drawable
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.UserHandle
+import id.clonex.app.profile.WorkProfileEngine
+import id.clonex.app.profile.WorkProfileManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
@@ -52,6 +58,8 @@ interface VirtualEngine {
 
 sealed class EngineResult {
     data object NotIntegrated : EngineResult()
+    data object Success : EngineResult()
+    data class Failed(val reason: String) : EngineResult()
 }
 
 class MainActivity : ComponentActivity() {
@@ -64,6 +72,12 @@ class MainActivity : ComponentActivity() {
         ApkImportRepository(this, CloneDatabase.getInstance(this).importedApkDao())
     }
 
+    /** Work-profile engine (Plan B, v0.4.0-poc.1). Reuses the VirtualEngine
+     * boundary: launch() starts the instance's app inside the managed profile. */
+    private val workProfileEngine: WorkProfileEngine by lazy {
+        WorkProfileEngine(this, repository)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
@@ -71,9 +85,11 @@ class MainActivity : ComponentActivity() {
                 CloneXScreen(
                     repository = repository,
                     importRepository = importRepository,
+                    workProfileEngine = workProfileEngine,
                     loadApps = { loadLaunchableApps() },
                     launchOriginal = { packageName -> launchOriginal(packageName) },
-                    sourceVersion = { packageName -> readSourceVersion(packageName) }
+                    sourceVersion = { packageName -> readSourceVersion(packageName) },
+                    apkPaths = { packageName -> readApkPaths(packageName) }
                 )
             }
         }
@@ -114,6 +130,18 @@ class MainActivity : ComponentActivity() {
                 info.versionName
             }.getOrNull()
         }
+
+    /** APK file paths (base APK + splits) of an installed app, or null if
+     * unreadable. Used as the install source for work-profile copies:
+     * ApplicationInfo.sourceDir is world-readable, so the bridge activity
+     * inside the profile can read it directly. */
+    private suspend fun readApkPaths(packageName: String): Pair<String, List<String>>? =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val info = packageManager.getApplicationInfo(packageName, 0)
+                info.sourceDir to (info.splitSourceDirs?.toList().orEmpty())
+            }.getOrNull()
+        }
 }
 
 @Composable
@@ -134,9 +162,11 @@ private fun CloneXTheme(content: @Composable () -> Unit) {
 private fun CloneXScreen(
     repository: CloneRepository,
     importRepository: ApkImportRepository,
+    workProfileEngine: VirtualEngine,
     loadApps: suspend () -> List<InstalledApp>,
     launchOriginal: (String) -> Unit,
-    sourceVersion: suspend (String) -> String?
+    sourceVersion: suspend (String) -> String?,
+    apkPaths: suspend (String) -> Pair<String, List<String>>?
 ) {
     var apps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
     val records by repository.instances.collectAsState(initial = emptyList())
@@ -151,6 +181,85 @@ private fun CloneXScreen(
     var importError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    val activity = context as Activity
+
+    // ---- Work profile state (Plan B, v0.4.0-poc.1) ----
+    var profileSupported by remember { mutableStateOf<Boolean?>(null) }
+    var profileAllowed by remember { mutableStateOf(false) }
+    var profileHandle by remember { mutableStateOf<UserHandle?>(null) }
+    var profileQuiet by remember { mutableStateOf(false) }
+    var profileApps by remember { mutableStateOf<List<WorkProfileManager.ProfileApp>>(emptyList()) }
+    var profileMessage by remember { mutableStateOf<String?>(null) }
+
+    suspend fun refreshProfile() {
+        val appContext = context.applicationContext
+        val supported = withContext(Dispatchers.IO) { WorkProfileManager.isSupported(appContext) }
+        val allowed = if (supported) {
+            withContext(Dispatchers.IO) { WorkProfileManager.isProvisioningAllowed(appContext) }
+        } else false
+        val handle = withContext(Dispatchers.IO) { WorkProfileManager.getProfileUserHandle(appContext) }
+        val quiet = handle?.let {
+            withContext(Dispatchers.IO) { WorkProfileManager.isQuietModeEnabled(appContext, it) }
+        } ?: false
+        val apps = handle?.let {
+            withContext(Dispatchers.IO) { WorkProfileManager.getProfileApps(appContext, it) }
+        } ?: emptyList()
+        profileSupported = supported
+        profileAllowed = allowed
+        profileHandle = handle
+        profileQuiet = quiet
+        profileApps = apps
+    }
+
+    /** Mark each work-profile instance READY when its app is installed in
+     * the profile, ERROR when it is not. The profile app list (Engine tab)
+     * is the ground truth; this only updates the stored record state. */
+    fun checkProfileInstances() {
+        val handle = profileHandle ?: return
+        scope.launch {
+            records.filter { it.engineId == WorkProfileManager.ENGINE_ID }.forEach { record ->
+                val installed = withContext(Dispatchers.IO) {
+                    WorkProfileManager.isPackageInstalledInProfile(context, record.sourcePackage, handle)
+                }
+                repository.setState(record.id, if (installed) "READY" else "ERROR")
+            }
+            refreshProfile()
+        }
+    }
+
+    val provisionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            profileMessage = "Provisioning selesai — memeriksa status profil…"
+        } else {
+            profileMessage = "Pembuatan profil dibatalkan atau ditolak sistem."
+        }
+        scope.launch { refreshProfile() }
+    }
+
+    fun startProvisioning() {
+        val intent = WorkProfileManager.buildProvisioningIntent(context)
+        if (intent == null) {
+            profileMessage = "Perangkat ini tidak bisa memulai provisioning profil kerja."
+            return
+        }
+        try {
+            provisionLauncher.launch(intent)
+        } catch (e: Exception) {
+            // Retry with the String-extra form from the official DPC guide.
+            val fallback = WorkProfileManager.buildProvisioningIntentFallback(context)
+            if (fallback != null) {
+                try {
+                    provisionLauncher.launch(fallback)
+                } catch (e2: Exception) {
+                    profileMessage = "Gagal memulai provisioning: ${e2.message}"
+                }
+            } else {
+                profileMessage = "Gagal memulai provisioning: ${e.message}"
+            }
+        }
+    }
 
     // Custom icon picker (Storage Access Framework). The picked URI is
     // persisted so the thumbnail still loads after the app restarts.
@@ -186,6 +295,7 @@ private fun CloneXScreen(
     LaunchedEffect(Unit) {
         apps = runCatching { loadApps() }.getOrDefault(emptyList())
         loading = false
+        refreshProfile()
     }
 
     val visibleApps = apps.filter {
@@ -229,7 +339,7 @@ private fun CloneXScreen(
                 title = {
                     Column {
                         Text("CloneX", style = MaterialTheme.typography.titleLarge)
-                        Text("Hybrid Performance • v0.3", style = MaterialTheme.typography.labelSmall)
+                        Text("Work Profile PoC • v0.4.0-poc.1", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             )
@@ -303,7 +413,48 @@ private fun CloneXScreen(
                                             )
                                             selectedTab = 1
                                         }
-                                    }
+                                    },
+                                    // Work profile copy: one extra copy per app,
+                                    // installed via the bridge inside the profile.
+                                    // System apps are out of PoC scope (they need
+                                    // enableSystemApp, not a PackageInstaller session).
+                                    onCloneToProfile = if (profileHandle != null && !app.isSystem) {
+                                        {
+                                            scope.launch {
+                                                val paths = apkPaths(app.packageName)
+                                                val handle = profileHandle
+                                                if (paths == null || handle == null) {
+                                                    profileMessage = "Tidak bisa membaca APK ${app.label}."
+                                                    return@launch
+                                                }
+                                                val existing = records.count {
+                                                    it.sourcePackage == app.packageName &&
+                                                        it.engineId == WorkProfileManager.ENGINE_ID
+                                                }
+                                                if (existing > 0) {
+                                                    profileMessage = "Sudah ada salinan ${app.label} di profil kerja (maks. 1 per aplikasi)."
+                                                    return@launch
+                                                }
+                                                val record = repository.create(
+                                                    sourcePackage = app.packageName,
+                                                    sourceVersion = sourceVersion(app.packageName),
+                                                    displayName = "${app.label} (Profil Kerja)",
+                                                    engineId = WorkProfileManager.ENGINE_ID,
+                                                    profileUserId = handle.identifier
+                                                )
+                                                val started = WorkProfileManager.requestInstallInProfile(
+                                                    activity, app.packageName, paths.first, paths.second
+                                                )
+                                                if (!started) {
+                                                    profileMessage = "Gagal memulai instalasi ke profil — periksa filter lintas profil."
+                                                    repository.setState(record.id, "ERROR")
+                                                } else {
+                                                    profileMessage = "Ikuti dialog instalasi sistem, lalu ketuk Periksa di tab Clones."
+                                                }
+                                                selectedTab = 1
+                                            }
+                                        }
+                                    } else null
                                 )
                             }
                         }
@@ -312,7 +463,8 @@ private fun CloneXScreen(
                 1 -> {
                     Text("Instance terdaftar", style = MaterialTheme.typography.titleMedium)
                     Text(
-                        "Ini masih daftar konfigurasi instance, belum menjalankan aplikasi virtual. " +
+                        "Instance profil kerja bisa dijalankan (salinan asli di dalam work " +
+                            "profile). Instance biasa masih daftar konfigurasi saja. " +
                             "Daftar ini tersimpan dan tetap ada setelah aplikasi ditutup.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -334,37 +486,225 @@ private fun CloneXScreen(
                                         iconPicker.launch("image/*")
                                     },
                                     onDelete = {
-                                        scope.launch { repository.delete(record.id) }
-                                    }
+                                        scope.launch {
+                                            val handle = profileHandle
+                                            if (record.engineId == WorkProfileManager.ENGINE_ID && handle != null) {
+                                                val installed = withContext(Dispatchers.IO) {
+                                                    WorkProfileManager.isPackageInstalledInProfile(
+                                                        context, record.sourcePackage, handle
+                                                    )
+                                                }
+                                                if (installed) {
+                                                    WorkProfileManager.requestUninstallInProfile(
+                                                        activity, record.sourcePackage
+                                                    )
+                                                }
+                                            }
+                                            repository.delete(record.id)
+                                        }
+                                    },
+                                    onLaunchProfile = if (record.engineId == WorkProfileManager.ENGINE_ID) {
+                                        {
+                                            scope.launch {
+                                                when (val result = workProfileEngine.launch(record.id)) {
+                                                    is EngineResult.Success -> { /* launched */ }
+                                                    is EngineResult.Failed -> profileMessage = result.reason
+                                                    is EngineResult.NotIntegrated -> profileMessage = "Engine belum terintegrasi"
+                                                }
+                                            }
+                                        }
+                                    } else null,
+                                    onCheckProfile = if (record.engineId == WorkProfileManager.ENGINE_ID) {
+                                        {
+                                            scope.launch {
+                                                val handle = profileHandle
+                                                if (handle == null) {
+                                                    profileMessage = "Profil kerja belum ada."
+                                                } else {
+                                                    val installed = withContext(Dispatchers.IO) {
+                                                        WorkProfileManager.isPackageInstalledInProfile(
+                                                            context, record.sourcePackage, handle
+                                                        )
+                                                    }
+                                                    repository.setState(
+                                                        record.id, if (installed) "READY" else "ERROR"
+                                                    )
+                                                    if (!installed) {
+                                                        profileMessage = "Aplikasi belum terinstal di profil kerja."
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    } else null
                                 )
                             }
                         }
                     }
                 }
                 2 -> {
-                    Text("Virtualization Engine", style = MaterialTheme.typography.titleLarge)
-                    Spacer(Modifier.height(12.dp))
-                    Card {
-                        Column(Modifier.padding(16.dp)) {
-                            Text("Engine belum terintegrasi", style = MaterialTheme.typography.titleMedium)
-                            Spacer(Modifier.height(6.dp))
+                    LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        item {
+                            Text("Profil Kerja (Work Profile)", style = MaterialTheme.typography.titleLarge)
                             Text(
-                                "CloneX v0.3 hanya memindai aplikasi, mengimpor APK, dan mengelola " +
-                                    "metadata instance yang tersimpan. VirtualApp/engine lain perlu " +
-                                    "audit lisensi, kompatibilitas Android, keamanan, dan integrasi " +
-                                    "sebelum aplikasi hasil clone dapat dijalankan.",
-                                style = MaterialTheme.typography.bodyMedium
+                                "Plan B v0.4.0-poc.1: CloneX menjadi pengelola satu work profile " +
+                                    "Android. Satu aplikasi hanya bisa punya satu salinan tambahan, " +
+                                    "dan instalasi selalu minta konfirmasi sistem.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        item {
+                            Card {
+                                Column(Modifier.padding(16.dp)) {
+                                    when {
+                                        profileSupported == false -> {
+                                            Text(
+                                                "Tidak didukung perangkat ini",
+                                                style = MaterialTheme.typography.titleMedium
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                "Perangkat ini tidak punya fitur managed profile.",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                        profileHandle != null -> {
+                                            Text(
+                                                if (profileQuiet) "Profil kerja dijeda"
+                                                else "Profil kerja aktif (user ${profileHandle!!.identifier})",
+                                                style = MaterialTheme.typography.titleMedium
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                if (profileQuiet) "Aplikasi profil disembunyikan dan notifikasinya berhenti sampai dilanjutkan."
+                                                else "CloneX adalah pengelola profil ini. Aplikasi di profil terisolasi dari profil utama.",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                        else -> {
+                                            Text(
+                                                "Belum ada profil kerja",
+                                                style = MaterialTheme.typography.titleMedium
+                                            )
+                                            Spacer(Modifier.height(6.dp))
+                                            Text(
+                                                "Sistem akan membuat satu profil kerja dan CloneX menjadi " +
+                                                    "pengelolanya. Satu profil per perangkat, satu salinan " +
+                                                    "per aplikasi. Profil bisa dihapus kapan saja dari " +
+                                                    "Setelan → Akun.",
+                                                style = MaterialTheme.typography.bodyMedium
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        profileMessage?.let { msg ->
+                            item { Text(msg, style = MaterialTheme.typography.bodyMedium) }
+                        }
+                        if (profileHandle == null) {
+                            item {
+                                Button(
+                                    onClick = { startProvisioning() },
+                                    enabled = profileSupported == true && profileAllowed,
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Buat Profil Kerja") }
+                            }
+                            if (profileSupported == true && !profileAllowed) {
+                                item {
+                                    Text(
+                                        "Provisioning tidak diizinkan saat ini — mungkin sudah ada " +
+                                            "profil kerja lain atau pengelola perangkat di HP ini.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.error
+                                    )
+                                }
+                            }
+                        } else {
+                            item {
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Button(
+                                        onClick = {
+                                            scope.launch {
+                                                val handle = profileHandle ?: return@launch
+                                                val ok = withContext(Dispatchers.IO) {
+                                                    WorkProfileManager.setProfileQuiet(
+                                                        context, handle, !profileQuiet
+                                                    )
+                                                }
+                                                if (ok) refreshProfile()
+                                                else profileMessage = "Gagal mengubah mode jeda profil."
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text(if (profileQuiet) "Lanjutkan Profil" else "Jeda Profil") }
+                                    OutlinedButton(
+                                        onClick = {
+                                            scope.launch { refreshProfile() }
+                                            checkProfileInstances()
+                                        },
+                                        modifier = Modifier.weight(1f)
+                                    ) { Text("Muat ulang") }
+                                }
+                            }
+                            item {
+                                OutlinedButton(
+                                    onClick = { WorkProfileManager.openRemoveProfileSettings(context) },
+                                    modifier = Modifier.fillMaxWidth()
+                                ) { Text("Hapus Profil Kerja (via Setelan → Akun)") }
+                            }
+                            item {
+                                Text(
+                                    "Aplikasi di profil kerja (${profileApps.size})",
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                            }
+                            if (profileApps.isEmpty()) {
+                                item {
+                                    Text(
+                                        "Belum ada aplikasi di profil. Buka tab Apps lalu ketuk " +
+                                            "\"Clone ke Profil\" pada aplikasi.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                items(profileApps, key = { it.component.flattenToString() }) { app ->
+                                    val handle = profileHandle ?: return@items
+                                    ProfileAppRow(
+                                        app = app,
+                                        profileHandle = handle,
+                                        onLaunch = {
+                                            scope.launch {
+                                                val ok = withContext(Dispatchers.IO) {
+                                                    WorkProfileManager.launchInProfile(
+                                                        context, app.component, handle
+                                                    )
+                                                }
+                                                if (!ok) profileMessage = "Gagal meluncurkan ${app.label} di profil."
+                                            }
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                        item { Text("Status fitur") }
+                        item {
+                            StatusLine(
+                                "Pemisahan data (OS-level)",
+                                if (profileHandle != null) "Aktif (Work Profile)" else "Belum tersedia"
+                            )
+                        }
+                        item { StatusLine("Salinan per aplikasi", "Maks. 1") }
+                        item { StatusLine("Multi-instance runtime", "Tidak (batas OS)") }
+                        item { StatusLine("Instalasi ke profil", "Dialog konfirmasi sistem") }
+                        item { StatusLine("Pemindaian aplikasi", "Aktif") }
+                        item { StatusLine("Import APK", "Aktif") }
+                        item { StatusLine("Daftar instance", "Tersimpan (Room)") }
                     }
-                    Spacer(Modifier.height(12.dp))
-                    Text("Status fitur")
-                    StatusLine("Pemindaian aplikasi", "Aktif")
-                    StatusLine("Import APK", "Aktif")
-                    StatusLine("Daftar instance", "Tersimpan (Room)")
-                    StatusLine("Pemisahan data virtual", "Belum tersedia")
-                    StatusLine("Multi-instance runtime", "Belum tersedia")
-                    StatusLine("Export APK hasil clone", "Belum tersedia")
                 }
                 3 -> {
                     Text("Import APK", style = MaterialTheme.typography.titleLarge)
@@ -451,7 +791,12 @@ private fun StatusCard(appCount: Int, cloneCount: Int) {
 }
 
 @Composable
-private fun AppRow(app: InstalledApp, onOpen: () -> Unit, onCreate: () -> Unit) {
+private fun AppRow(
+    app: InstalledApp,
+    onOpen: () -> Unit,
+    onCreate: () -> Unit,
+    onCloneToProfile: (() -> Unit)? = null
+) {
     Card {
         Row(
             Modifier.fillMaxWidth().padding(12.dp),
@@ -465,6 +810,9 @@ private fun AppRow(app: InstalledApp, onOpen: () -> Unit, onCreate: () -> Unit) 
             Column(horizontalAlignment = Alignment.End) {
                 TextButton(onClick = onOpen) { Text("Buka") }
                 Button(onClick = onCreate) { Text("Buat instance") }
+                if (onCloneToProfile != null) {
+                    OutlinedButton(onClick = onCloneToProfile) { Text("Clone ke Profil") }
+                }
             }
         }
     }
@@ -492,7 +840,9 @@ private fun InstanceCard(
     record: CloneInstance,
     onRename: () -> Unit,
     onPickIcon: () -> Unit,
-    onDelete: () -> Unit
+    onDelete: () -> Unit,
+    onLaunchProfile: (() -> Unit)? = null,
+    onCheckProfile: (() -> Unit)? = null
 ) {
     val context = LocalContext.current
     var bitmap by remember(record.iconUri) { mutableStateOf<Bitmap?>(null) }
@@ -534,8 +884,22 @@ private fun InstanceCard(
                         (record.sourceVersion?.let { " • v$it" } ?: ""),
                     style = MaterialTheme.typography.labelSmall
                 )
+                if (record.engineId == WorkProfileManager.ENGINE_ID) {
+                    Text(
+                        "Work Profile" +
+                            (record.profileUserId?.let { " • user $it" } ?: ""),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
             }
             Column(horizontalAlignment = Alignment.End) {
+                if (onLaunchProfile != null) {
+                    Button(onClick = onLaunchProfile) { Text("Jalankan") }
+                }
+                if (onCheckProfile != null) {
+                    TextButton(onClick = onCheckProfile) { Text("Periksa") }
+                }
                 TextButton(onClick = onRename) { Text("Ubah nama") }
                 TextButton(onClick = onPickIcon) { Text("Ikon") }
                 TextButton(onClick = onDelete) { Text("Hapus daftar") }
@@ -613,6 +977,70 @@ private suspend fun loadFileBitmap(path: String): Bitmap? =
             BitmapFactory.decodeFile(path, opts)
         }.getOrNull()
     }
+
+/** One launchable app inside the work profile, with its badged (briefcase) icon. */
+@Composable
+private fun ProfileAppRow(
+    app: WorkProfileManager.ProfileApp,
+    profileHandle: UserHandle,
+    onLaunch: () -> Unit
+) {
+    val context = LocalContext.current
+    var bitmap by remember(app.component) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(app.component) {
+        bitmap = withContext(Dispatchers.IO) {
+            WorkProfileManager.getBadgedAppIcon(context, profileHandle, app.component)
+                ?.let { drawableToBitmap(it) }
+        }
+    }
+
+    Card {
+        Row(
+            Modifier.fillMaxWidth().padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "Ikon ${app.label}",
+                    modifier = Modifier.size(48.dp).clip(CircleShape)
+                )
+            } else {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        app.label.firstOrNull()?.uppercase() ?: "?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(app.label, style = MaterialTheme.typography.titleMedium)
+                Text(app.packageName, style = MaterialTheme.typography.bodySmall)
+            }
+            Button(onClick = onLaunch) { Text("Jalankan") }
+        }
+    }
+}
+
+/** Renders any Drawable into a Bitmap for Compose display. */
+private fun drawableToBitmap(drawable: Drawable): Bitmap {
+    if (drawable is android.graphics.drawable.BitmapDrawable) {
+        drawable.bitmap?.let { return it }
+    }
+    val width = drawable.intrinsicWidth.takeIf { it > 0 } ?: 96
+    val height = drawable.intrinsicHeight.takeIf { it > 0 } ?: 96
+    val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap)
+    drawable.setBounds(0, 0, width, height)
+    drawable.draw(canvas)
+    return bitmap
+}
 
 @Composable
 private fun StatusLine(title: String, status: String) {

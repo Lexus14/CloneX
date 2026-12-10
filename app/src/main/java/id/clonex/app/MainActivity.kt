@@ -28,6 +28,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import id.clonex.app.data.CloneDatabase
 import id.clonex.app.data.CloneInstance
+import id.clonex.app.data.ImportedApk
+import id.clonex.app.repository.ApkImportRepository
 import id.clonex.app.repository.CloneRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -58,12 +60,17 @@ class MainActivity : ComponentActivity() {
         CloneRepository(CloneDatabase.getInstance(this).cloneDao())
     }
 
+    private val importRepository: ApkImportRepository by lazy {
+        ApkImportRepository(this, CloneDatabase.getInstance(this).importedApkDao())
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContent {
             CloneXTheme {
                 CloneXScreen(
                     repository = repository,
+                    importRepository = importRepository,
                     loadApps = { loadLaunchableApps() },
                     launchOriginal = { packageName -> launchOriginal(packageName) },
                     sourceVersion = { packageName -> readSourceVersion(packageName) }
@@ -126,18 +133,22 @@ private fun CloneXTheme(content: @Composable () -> Unit) {
 @Composable
 private fun CloneXScreen(
     repository: CloneRepository,
+    importRepository: ApkImportRepository,
     loadApps: suspend () -> List<InstalledApp>,
     launchOriginal: (String) -> Unit,
     sourceVersion: suspend (String) -> String?
 ) {
     var apps by remember { mutableStateOf<List<InstalledApp>>(emptyList()) }
     val records by repository.instances.collectAsState(initial = emptyList())
+    val imported by importRepository.importedApks.collectAsState(initial = emptyList())
     var loading by remember { mutableStateOf(true) }
     var selectedTab by remember { mutableIntStateOf(0) }
     var search by remember { mutableStateOf("") }
     var renameTarget by remember { mutableStateOf<CloneInstance?>(null) }
     var renameText by remember { mutableStateOf("") }
     var iconTargetId by remember { mutableStateOf<String?>(null) }
+    var importing by remember { mutableStateOf(false) }
+    var importError by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
 
@@ -155,6 +166,21 @@ private fun CloneXScreen(
             )
         }
         scope.launch { repository.setIcon(targetId, uri.toString()) }
+    }
+
+    // APK import picker (Storage Access Framework). The file is only
+    // read for metadata; it is never installed or modified.
+    val apkPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri: Uri? ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        importError = null
+        importing = true
+        scope.launch {
+            val result = importRepository.importApk(uri)
+            importing = false
+            result.onFailure { importError = it.message ?: "Gagal mengimpor APK" }
+        }
     }
 
     LaunchedEffect(Unit) {
@@ -203,7 +229,7 @@ private fun CloneXScreen(
                 title = {
                     Column {
                         Text("CloneX", style = MaterialTheme.typography.titleLarge)
-                        Text("Hybrid Performance • v0.2", style = MaterialTheme.typography.labelSmall)
+                        Text("Hybrid Performance • v0.3", style = MaterialTheme.typography.labelSmall)
                     }
                 }
             )
@@ -227,6 +253,12 @@ private fun CloneXScreen(
                     onClick = { selectedTab = 2 },
                     icon = { Text("⚙") },
                     label = { Text("Engine") }
+                )
+                NavigationBarItem(
+                    selected = selectedTab == 3,
+                    onClick = { selectedTab = 3 },
+                    icon = { Text("↓") },
+                    label = { Text("Import") }
                 )
             }
         }
@@ -309,7 +341,7 @@ private fun CloneXScreen(
                         }
                     }
                 }
-                else -> {
+                2 -> {
                     Text("Virtualization Engine", style = MaterialTheme.typography.titleLarge)
                     Spacer(Modifier.height(12.dp))
                     Card {
@@ -317,10 +349,10 @@ private fun CloneXScreen(
                             Text("Engine belum terintegrasi", style = MaterialTheme.typography.titleMedium)
                             Spacer(Modifier.height(6.dp))
                             Text(
-                                "CloneX v0.2 hanya memindai aplikasi dan mengelola metadata instance " +
-                                    "yang tersimpan. VirtualApp/engine lain perlu audit lisensi, " +
-                                    "kompatibilitas Android, keamanan, dan integrasi sebelum aplikasi " +
-                                    "hasil clone dapat dijalankan.",
+                                "CloneX v0.3 hanya memindai aplikasi, mengimpor APK, dan mengelola " +
+                                    "metadata instance yang tersimpan. VirtualApp/engine lain perlu " +
+                                    "audit lisensi, kompatibilitas Android, keamanan, dan integrasi " +
+                                    "sebelum aplikasi hasil clone dapat dijalankan.",
                                 style = MaterialTheme.typography.bodyMedium
                             )
                         }
@@ -328,10 +360,71 @@ private fun CloneXScreen(
                     Spacer(Modifier.height(12.dp))
                     Text("Status fitur")
                     StatusLine("Pemindaian aplikasi", "Aktif")
+                    StatusLine("Import APK", "Aktif")
                     StatusLine("Daftar instance", "Tersimpan (Room)")
                     StatusLine("Pemisahan data virtual", "Belum tersedia")
                     StatusLine("Multi-instance runtime", "Belum tersedia")
                     StatusLine("Export APK hasil clone", "Belum tersedia")
+                }
+                3 -> {
+                    Text("Import APK", style = MaterialTheme.typography.titleLarge)
+                    Text(
+                        "Pilih file .apk, .apks, atau .xapk. CloneX hanya membaca nama, paket, " +
+                            "versi, dan ikonnya — file tidak diinstal, tidak dijalankan, dan " +
+                            "tidak diubah.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    Button(
+                        onClick = {
+                            apkPicker.launch(
+                                arrayOf("application/vnd.android.package-archive", "*/*")
+                            )
+                        },
+                        enabled = !importing,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(if (importing) "Mengimpor…" else "Pilih file APK")
+                    }
+                    if (importing) {
+                        Spacer(Modifier.height(12.dp))
+                        Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
+                            CircularProgressIndicator()
+                        }
+                    }
+                    importError?.let { error ->
+                        Spacer(Modifier.height(8.dp))
+                        Text(error, color = MaterialTheme.colorScheme.error)
+                    }
+                    Spacer(Modifier.height(12.dp))
+                    if (imported.isEmpty()) {
+                        EmptyState("Belum ada APK yang diimpor.")
+                    } else {
+                        LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(imported, key = { it.id }) { apk ->
+                                ImportedApkCard(
+                                    apk = apk,
+                                    onCreateInstance = {
+                                        scope.launch {
+                                            val count = records.count { it.sourcePackage == apk.packageName }
+                                            repository.create(
+                                                sourcePackage = apk.packageName,
+                                                sourceVersion = apk.versionName,
+                                                displayName = "${apk.label} (Clone ${count + 1})"
+                                            )
+                                            selectedTab = 1
+                                        }
+                                    },
+                                    onDelete = {
+                                        scope.launch {
+                                            importRepository.delete(apk.id, apk.iconPath)
+                                        }
+                                    }
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -450,6 +543,76 @@ private fun InstanceCard(
         }
     }
 }
+
+@Composable
+private fun ImportedApkCard(
+    apk: ImportedApk,
+    onCreateInstance: () -> Unit,
+    onDelete: () -> Unit
+) {
+    var bitmap by remember(apk.iconPath) { mutableStateOf<Bitmap?>(null) }
+    LaunchedEffect(apk.iconPath) {
+        bitmap = apk.iconPath?.let { loadFileBitmap(it) }
+    }
+
+    Card {
+        Row(
+            Modifier.fillMaxWidth().padding(12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            // Extracted APK icon, or a letter placeholder.
+            if (bitmap != null) {
+                Image(
+                    bitmap = bitmap!!.asImageBitmap(),
+                    contentDescription = "Ikon ${apk.label}",
+                    modifier = Modifier.size(48.dp).clip(CircleShape)
+                )
+            } else {
+                Box(
+                    Modifier.size(48.dp).clip(CircleShape)
+                        .background(MaterialTheme.colorScheme.primaryContainer),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        apk.label.firstOrNull()?.uppercase() ?: "?",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(apk.label, style = MaterialTheme.typography.titleMedium)
+                Text(apk.packageName, style = MaterialTheme.typography.bodySmall)
+                Text(
+                    (apk.versionName?.let { "v$it" } ?: "versi tidak diketahui") +
+                        (if (apk.isSplit) " • Split • ${apk.splitCount} APK" else " • APK tunggal"),
+                    style = MaterialTheme.typography.labelSmall
+                )
+                Text(apk.fileName, style = MaterialTheme.typography.labelSmall)
+            }
+            Column(horizontalAlignment = Alignment.End) {
+                Button(onClick = onCreateInstance) { Text("Buat instance") }
+                TextButton(onClick = onDelete) { Text("Hapus") }
+            }
+        }
+    }
+}
+
+/** Decodes a downscaled thumbnail from a PNG file path on the IO dispatcher. */
+private suspend fun loadFileBitmap(path: String): Bitmap? =
+    withContext(Dispatchers.IO) {
+        runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(path, bounds)
+            val target = 192
+            var sample = 1
+            val maxSide = maxOf(bounds.outWidth, bounds.outHeight)
+            while (maxSide / sample > target) sample *= 2
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            BitmapFactory.decodeFile(path, opts)
+        }.getOrNull()
+    }
 
 @Composable
 private fun StatusLine(title: String, status: String) {

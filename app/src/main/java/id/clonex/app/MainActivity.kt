@@ -440,7 +440,7 @@ private fun CloneXScreen(
                                                     sourceVersion = sourceVersion(app.packageName),
                                                     displayName = "${app.label} (Profil Kerja)",
                                                     engineId = WorkProfileManager.ENGINE_ID,
-                                                    profileUserId = handle.identifier
+                                                    profileUserId = WorkProfileManager.userIdOf(handle)
                                                 )
                                                 val started = WorkProfileManager.requestInstallInProfile(
                                                     activity, app.packageName, paths.first, paths.second
@@ -571,7 +571,7 @@ private fun CloneXScreen(
                                         profileHandle != null -> {
                                             Text(
                                                 if (profileQuiet) "Profil kerja dijeda"
-                                                else "Profil kerja aktif (user ${profileHandle!!.identifier})",
+                                                else "Profil kerja aktif (user ${WorkProfileManager.userIdOf(profileHandle!!)})",
                                                 style = MaterialTheme.typography.titleMedium
                                             )
                                             Spacer(Modifier.height(6.dp))

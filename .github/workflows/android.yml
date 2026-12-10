@@ -32,19 +32,21 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: CloneX-v0.2-debug
+          name: CloneX-v0.3-debug
           path: app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
-      - name: Publish APK to GitHub Release v0.2.0
+      - name: Publish APK to GitHub Release v0.3.0
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v0.2.0
-          name: CloneX v0.2.0
+          tag_name: v0.3.0
+          name: CloneX v0.3.0
           body: |
-            CloneX v0.2.0 — Persistent Instance Manager.
-            - Instance tersimpan di Room (tetap ada setelah aplikasi ditutup)
-            - UUID permanen, ubah nama, hapus, ikon kustom
+            CloneX v0.3.0 — APK Import.
+            - Import file .apk, .apks, .xapk lewat Storage Access Framework
+            - Baca metadata APK dengan aman (nama, paket, versi, ikon) tanpa install
+            - Split APK terdeteksi (base + jumlah APK di dalamnya)
+            - Instance dari APK yang diimpor, tetap tersimpan di Room
             - Belum menjalankan clone (engine virtualisasi belum terintegrasi)
           files: app/build/outputs/apk/debug/app-debug.apk
           fail_on_unmatched_files: true
